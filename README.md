@@ -157,6 +157,7 @@ Add to your `config/config.js`:
 | `wcOverrides` | object | see below | Weather code override multipliers (0.0–1.0) |
 | `showScore` | bool | `false` | Show HCI score (0–100) next to city name |
 | `showTop1History` | bool | `false` | Show last 2 TOP1 cities |
+| `showFetchTime` | bool | `false` | Show time of the last data fetch left of the current TOP1 entry (requires `showTop1History`) |
 | `decimalPlacesTemp` | int | `1` | Decimal places for temperature display |
 | `tempSensitive` | bool | `true` | Enable temperature-based color gradient |
 | `tempColorGradient` | array | see above | Temperature-to-color mapping for gradient |
@@ -164,8 +165,13 @@ Add to your `config/config.js`:
 | `historyColor` | string | `"grey"` | Color of the TOP1 history |
 | `temperatureColor` | string | `"white"` | Fixed temperature color (when `tempSensitive: false`) |
 | `openmeteoMaxQueriesPerDay` | int | `5000` | API query budget per day |
+| `lat` | float | `52.52` | Latitude of the mirror location; polling pauses from 1 h after sunset until 1 h before sunrise |
+| `lon` | float | `13.405` | Longitude of the mirror location (see `lat`) |
+| `useBinaryJump` | bool | `true` | After an HTTP 429 daily limit: `true` raises the detected limit gradually (doubling per day), `false` returns to `openmeteoMaxQueriesPerDay` as soon as the API answers again |
+| `snifferIntervalMs` | int | `1800000` | Probe interval (ms) while polling sleeps after a daily limit (30 min) |
 | `statisticsFileName` | string | `"BestWeatherStatisticsHCI.csv"` | Statistics output file |
 | `animationSpeed` | int | `1000` | DOM update animation (ms) |
+| `DebugLevel` | string | — | Log level: `"ERROR"`, `"WARN"`, `"INFO"` or `"DEBUG"`. If unset, frontend logs at `INFO`, backend at `DEBUG` |
 
 #### Default Weather Code Overrides
 

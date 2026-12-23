@@ -72,6 +72,20 @@
     /* Die Farbe wird inline durch JavaScript gesetzt */
 }
 
+/* First history row: flex layout with fetch time (left) and city (right) */
+.MMM-Best-Weather .history-entry-row {
+    display: flex;
+    justify-content: space-between;
+    width: 100%;
+    font-size: 20px;
+    line-height: 1.2;
+}
+
+.MMM-Best-Weather .fetch-time {
+    font-size: 20px;
+    line-height: 1.2;
+}
+
 /* Style für den Fall, dass keine Historie-Daten vorhanden sind */
 .MMM-Best-Weather .no-history { /* NEU */
     font-size: 20px; /* Schriftgröße wie alte Precipitation */

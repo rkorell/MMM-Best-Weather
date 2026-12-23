@@ -26,6 +26,9 @@
  *                        Added apparent_temperature to API call. Extended CSV format with sub-scores.
  *   2026-02-19: Added level-based logging (DebugLevel config parameter).
  *              Replaced all console.log/error/warn with _log() helper using BestWeather prefix.
+ *   2026-04-08: AP-40: Adaptive 429 handling with binary jump recovery, night pause
+ *              (sunrise/sunset via SunCalc), poll window-based interval calculation,
+ *              and fetch timestamp in payload.
  */
 
 const NodeHelper = require("node_helper");
@@ -33,6 +36,7 @@ const Log = require("logger");
 const fetch = require("node-fetch"); // For API requests
 const SunCalc = require("suncalc"); // For sunrise/sunset calculations
 const fs = require("fs").promises; // For reading/writing file content
+const path = require("path");
 
 // Constants for minimum and maximum update intervals (in milliseconds)
 const MIN_UPDATE_INTERVAL = 60 * 1000; // 1 minute
@@ -41,6 +45,13 @@ const HTTP_TIMEOUT = 15 * 1000; // 15s timeout for API requests
 const RETRY_DELAY = 60 * 1000; // 60s retry on error (normal operation)
 const INITIAL_RETRY_DELAY = 2 * 1000; // 2s retry until first successful fetch
 
+// Adaptive rate limit constants
+const DEFAULT_WEATHER_BUDGET = 432; // Reserved for default weather module (288 + 144)
+const CONCURRENT_LIMIT_RETRY = 5 * 60 * 1000; // 5 min retry on concurrent request limit
+const UTC_MIDNIGHT_BUFFER = 60 * 1000; // 1 min buffer after UTC midnight
+const RATE_LIMIT_STATE_FILE = ".rate_limit_state.json";
+const DAYLIGHT_BUFFER = 60 * 60 * 1000; // 1h buffer before sunrise / after sunset
+
 module.exports = NodeHelper.create({
     // Store the loaded city data
     cities: [],
@@ -48,8 +59,19 @@ module.exports = NodeHelper.create({
     // Tracks whether at least one successful fetch has completed
     hasData: false,
 
+    // Cached last successful WEATHER_DATA payload for instant re-send on browser reload
+    lastWeatherPayload: null,
+
     // Debug level: default DEBUG until config arrives from frontend
     debugLevel: "DEBUG",
+
+    // Adaptive rate limit: null = use config value, number = empirically detected limit
+    adaptiveMaxQueries: null,
+
+    // Sleep mode after 429 daily limit
+    sleeping: false,
+    sleepStartUtcDate: null,
+    snifferTimer: null,
 
     // Level-based logging helper
     _log: function(level, msg) {
@@ -58,7 +80,6 @@ module.exports = NodeHelper.create({
         if (levels[level] <= configLevel) {
             const prefix = `BestWeather [${level}]:`;
             if (level === "ERROR") Log.error(prefix, msg);
-            else if (level === "WARN") Log.warn(prefix, msg);
             else Log.log(prefix, msg);
         }
     },
@@ -80,17 +101,259 @@ module.exports = NodeHelper.create({
         this._log("DEBUG", `Received notification: ${notification}`);
         if (notification === "START_WEATHER_POLL") {
             if (this.config) {
-                this._log("DEBUG", "START_WEATHER_POLL ignored, already polling");
+                this._log("INFO", "START_WEATHER_POLL: already polling (browser reload)");
+                if (this.lastWeatherPayload) {
+                    this._log("INFO", "Re-sending cached weather data to frontend");
+                    this.sendSocketNotification("WEATHER_DATA", this.lastWeatherPayload);
+                }
                 return;
             }
             this.config = payload;
             if (payload && payload.DebugLevel) {
                 this.debugLevel = payload.DebugLevel;
             }
-            this._log("INFO", "Config received, starting poll cycle");
-            this.pollWeather();
+            // Initialize async: load rate limit state, send cached CSV data, then start polling
+            this.initAndStartPolling(payload).catch(error => {
+                this._log("ERROR", `initAndStartPolling crashed: ${error.message}\n${error.stack}`);
+                this.pollWeather();
+            });
         }
     },
+
+    initAndStartPolling: async function(config) {
+        this._log("INFO", "initAndStartPolling entered");
+        try {
+            await this.loadRateLimitState();
+            await this.sendLastCsvData(config);
+        } catch (error) {
+            this._log("ERROR", `Init error: ${error.message}`);
+        }
+        this._log("INFO", "Config received, starting poll cycle");
+        this.pollWeather();
+    },
+
+    // --- CSV recovery: send last known data to frontend on startup ---
+
+    sendLastCsvData: async function(config) {
+        if (!config.statisticsFileName) return;
+        try {
+            const statsFilePath = this.path + "/" + config.statisticsFileName;
+            const data = await fs.readFile(statsFilePath, "utf8");
+            const lines = data.trim().split("\n");
+            if (lines.length <= 1) return; // Only header
+
+            const lastLine = lines[lines.length - 1];
+            const fields = lastLine.split(";");
+            // Timestamp;City;WeatherCode;Temperature;ApparentTemperature;Humidity;CloudCover;Precipitation;WindSpeed;TC;A;P;WC_Override;Score
+            if (fields.length < 14) return;
+
+            const cityName = fields[1];
+            const weatherCode = parseInt(fields[2], 10);
+            const temperature = parseFloat(fields[3]);
+            const apparentTemperature = parseFloat(fields[4]);
+            const score = parseFloat(fields[13]);
+
+            // Find city coordinates for isDay calculation
+            const city = this.cities.find(c => c.city === cityName);
+            let isDay = true;
+            if (city) {
+                const now = new Date();
+                const times = SunCalc.getTimes(now, city.lat, city.lon);
+                isDay = now > times.sunrise && now < times.sunset;
+            }
+
+            // Parse the CSV timestamp for fetchTime
+            const timestamp = fields[0]; // "DD.MM.YYYY HH:MM"
+            const tsParts = timestamp.split(" ");
+            const dateParts = tsParts[0].split(".");
+            const timeParts = tsParts[1].split(":");
+            const csvDate = new Date(
+                parseInt(dateParts[2], 10), parseInt(dateParts[1], 10) - 1, parseInt(dateParts[0], 10),
+                parseInt(timeParts[0], 10), parseInt(timeParts[1], 10)
+            );
+
+            this.lastWeatherPayload = {
+                cityName: cityName,
+                temperature: temperature,
+                apparentTemperature: apparentTemperature,
+                weatherCode: weatherCode,
+                score: score,
+                isDay: isDay,
+                weatherIconClass: this.getWeatherIcon(weatherCode, isDay),
+                fetchTime: csvDate.toISOString()
+            };
+            this.sendSocketNotification("WEATHER_DATA", this.lastWeatherPayload);
+            this.hasData = true;
+            this._log("INFO", `Sent last CSV data to frontend: ${cityName}, ${temperature}°C (from ${timestamp})`);
+        } catch (error) {
+            this._log("WARN", `Could not load last CSV data: ${error.message}`);
+        }
+    },
+
+    // --- Rate limit state management ---
+
+    getRateLimitStatePath: function() {
+        return path.join(this.path, RATE_LIMIT_STATE_FILE);
+    },
+
+    loadRateLimitState: async function() {
+        if (!this.config.useBinaryJump) {
+            // No binary jump: clean up flag file if present, use config limit
+            await this.deleteRateLimitState();
+            this.adaptiveMaxQueries = null;
+            return;
+        }
+
+        try {
+            const data = await fs.readFile(this.getRateLimitStatePath(), "utf8");
+            const state = JSON.parse(data);
+            const todayUtc = this.getUtcDateString(new Date());
+
+            if (state.utcDate === todayUtc) {
+                // Same UTC day: use the detected limit
+                this.adaptiveMaxQueries = state.detectedLimit;
+                this._log("INFO", `Rate limit state loaded: limit=${state.detectedLimit}, consecutiveOkDays=${state.consecutiveOkDays}`);
+            } else {
+                // New UTC day: apply binary jump
+                const daysSinceLimit = this.utcDayDifference(state.utcDate, todayUtc);
+                if (daysSinceLimit === 1 && state.consecutiveOkDays >= 0) {
+                    // Yesterday had a rate limit or was a recovery day — apply binary jump
+                    const newConsecutiveOkDays = state.consecutiveOkDays + 1;
+                    const jumpedLimit = state.detectedLimit * Math.pow(2, newConsecutiveOkDays);
+
+                    if (jumpedLimit >= (this.config ? this.config.openmeteoMaxQueriesPerDay || 5000 : 5000)) {
+                        // Recovered: delete flag file
+                        await this.deleteRateLimitState();
+                        this.adaptiveMaxQueries = null;
+                        this._log("INFO", `Binary jump complete: limit restored to config value, flag file deleted`);
+                    } else {
+                        this.adaptiveMaxQueries = jumpedLimit;
+                        await this.saveRateLimitState(state.detectedLimit, newConsecutiveOkDays);
+                        this._log("INFO", `Binary jump day ${newConsecutiveOkDays}: limit raised to ${jumpedLimit}`);
+                    }
+                } else if (daysSinceLimit > 1) {
+                    // More than one day gap — assume limits are back to normal
+                    await this.deleteRateLimitState();
+                    this.adaptiveMaxQueries = null;
+                    this._log("INFO", "Rate limit state expired (>1 day gap), reverting to config limit");
+                }
+            }
+        } catch {
+            // No flag file or parse error — normal operation
+            this.adaptiveMaxQueries = null;
+        }
+    },
+
+    saveRateLimitState: async function(detectedLimit, consecutiveOkDays) {
+        const state = {
+            detectedLimit: detectedLimit,
+            utcDate: this.getUtcDateString(new Date()),
+            consecutiveOkDays: consecutiveOkDays,
+            writtenAt: new Date().toISOString()
+        };
+        try {
+            await fs.writeFile(this.getRateLimitStatePath(), JSON.stringify(state, null, 2), "utf8");
+            this._log("DEBUG", `Rate limit state saved: ${JSON.stringify(state)}`);
+        } catch (error) {
+            this._log("ERROR", `Failed to save rate limit state: ${error.message}`);
+        }
+    },
+
+    deleteRateLimitState: async function() {
+        try {
+            await fs.unlink(this.getRateLimitStatePath());
+            this._log("DEBUG", "Rate limit state file deleted");
+        } catch {
+            // File didn't exist — that's fine
+        }
+    },
+
+    // --- UTC date helpers ---
+
+    getUtcDateString: function(date) {
+        return date.toISOString().substring(0, 10); // "YYYY-MM-DD"
+    },
+
+    utcDayDifference: function(dateStr1, dateStr2) {
+        const d1 = new Date(dateStr1 + "T00:00:00Z");
+        const d2 = new Date(dateStr2 + "T00:00:00Z");
+        return Math.round((d2 - d1) / (24 * 60 * 60 * 1000));
+    },
+
+    msUntilUtcMidnight: function() {
+        const now = new Date();
+        const tomorrow = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate() + 1));
+        return tomorrow.getTime() - now.getTime();
+    },
+
+    // --- CSV parser for today's poll count ---
+
+    countTodayUtcEntries: async function(statsFilePath) {
+        try {
+            const data = await fs.readFile(statsFilePath, "utf8");
+            const lines = data.trim().split("\n");
+            if (lines.length <= 1) return 0; // Only header or empty
+
+            const todayUtc = new Date();
+            const todayUtcDate = todayUtc.getUTCDate();
+            const todayUtcMonth = todayUtc.getUTCMonth(); // 0-based
+            const todayUtcYear = todayUtc.getUTCFullYear();
+
+            let count = 0;
+            for (let i = lines.length - 1; i >= 1; i--) {
+                const line = lines[i];
+                const semicolonIdx = line.indexOf(";");
+                if (semicolonIdx === -1) continue;
+
+                const timestamp = line.substring(0, semicolonIdx); // "DD.MM.YYYY HH:MM"
+                const parts = timestamp.split(" ");
+                if (parts.length < 2) continue;
+
+                const dateParts = parts[0].split(".");
+                if (dateParts.length !== 3) continue;
+
+                const day = parseInt(dateParts[0], 10);
+                const month = parseInt(dateParts[1], 10) - 1; // 0-based
+                const year = parseInt(dateParts[2], 10);
+                const timeParts = parts[1].split(":");
+                const hour = parseInt(timeParts[0], 10);
+                const minute = parseInt(timeParts[1], 10);
+
+                // CSV timestamps are in local time — convert to UTC for comparison
+                const localDate = new Date(year, month, day, hour, minute);
+                if (localDate.getUTCFullYear() === todayUtcYear &&
+                    localDate.getUTCMonth() === todayUtcMonth &&
+                    localDate.getUTCDate() === todayUtcDate) {
+                    count++;
+                } else if (localDate < new Date(Date.UTC(todayUtcYear, todayUtcMonth, todayUtcDate))) {
+                    // Past UTC date — stop scanning (CSV is chronological)
+                    break;
+                }
+            }
+            return count;
+        } catch {
+            return 0; // File not found or read error
+        }
+    },
+
+    // --- Daylight window calculation ---
+
+    getPollWindow: function(config) {
+        const now = new Date();
+        const sunTimes = SunCalc.getTimes(now, config.lat, config.lon);
+        const pollStart = new Date(sunTimes.sunrise.getTime() - DAYLIGHT_BUFFER);
+        const pollEnd = new Date(sunTimes.sunset.getTime() + DAYLIGHT_BUFFER);
+        return { pollStart, pollEnd, sunrise: sunTimes.sunrise, sunset: sunTimes.sunset };
+    },
+
+    getTomorrowPollStart: function(config) {
+        const tomorrow = new Date();
+        tomorrow.setDate(tomorrow.getDate() + 1);
+        const sunTimes = SunCalc.getTimes(tomorrow, config.lat, config.lon);
+        return new Date(sunTimes.sunrise.getTime() - DAYLIGHT_BUFFER);
+    },
+
+    // --- Main poll function ---
 
     pollWeather: async function() {
         const config = this.config;
@@ -102,6 +365,9 @@ module.exports = NodeHelper.create({
             if (this.cities.length === 0) {
                 throw new Error("No cities loaded, cannot fetch weather data");
             }
+
+            // Check for UTC day change and apply binary jump if needed
+            await this.checkDayChangeAndRecover();
 
             // 1. Prepare latitudes and longitudes for the Open-Meteo API
             const latitudes = this.cities.map(city => city.lat).join(",");
@@ -116,6 +382,27 @@ module.exports = NodeHelper.create({
             const timeout = setTimeout(() => controller.abort(), HTTP_TIMEOUT);
             const response = await fetch(openMeteoUrl, { signal: controller.signal });
             clearTimeout(timeout);
+
+            // Handle HTTP 429 specifically
+            if (response.status === 429) {
+                const errorBody = await response.text();
+                let reason = "";
+                try {
+                    reason = JSON.parse(errorBody).reason || "";
+                } catch { reason = errorBody; }
+
+                if (reason.toLowerCase().includes("daily")) {
+                    await this.handleDailyLimitReached(config);
+                    return; // handleDailyLimitReached schedules next poll
+                } else {
+                    // "Too many concurrent requests" or other 429
+                    this._log("WARN", `Concurrent/transient rate limit: ${reason}. Retrying in ${CONCURRENT_LIMIT_RETRY / 60000} min`);
+                    nextPollDelay = CONCURRENT_LIMIT_RETRY;
+                    this.scheduleNextPoll(nextPollDelay, config);
+                    return;
+                }
+            }
+
             if (!response.ok) {
                 const errorText = await response.text();
                 throw new Error(`Open-Meteo API error: ${response.statusText} - ${errorText}`);
@@ -218,22 +505,26 @@ module.exports = NodeHelper.create({
                 this._log("WARN", "Could not determine day/night for TOP1 city, defaulting to day");
             }
 
-            // 5. Calculate dynamic update interval
-            const openmeteoMaxQueriesPerDay = config.openmeteoMaxQueriesPerDay || 5000;
+            // 5. Calculate dynamic update interval (using poll window, not 24h)
+            const effectiveMaxQueries = this.adaptiveMaxQueries || config.openmeteoMaxQueriesPerDay || 5000;
             const numCitiesToQuery = this.cities.length;
 
             let calculatedUpdateIntervalMs;
             let resultingNumberOfQueriesPerDay = 0;
 
             if (numCitiesToQuery > 0) {
-                let updatesPerDayCandidate = Math.floor(openmeteoMaxQueriesPerDay / numCitiesToQuery);
+                let updatesPerDayCandidate = Math.floor(effectiveMaxQueries / numCitiesToQuery);
                 updatesPerDayCandidate = Math.floor(updatesPerDayCandidate / 10) * 10;
                 if (updatesPerDayCandidate === 0) {
                     updatesPerDayCandidate = 1;
                 }
 
-                const totalMinutesInDay = 24 * 60;
-                const intervalInMinutes = totalMinutesInDay / updatesPerDayCandidate;
+                // Poll window: only daylight hours (sunrise - 1h to sunset + 1h)
+                const { pollStart, pollEnd } = this.getPollWindow(config);
+                const pollWindowMs = pollEnd.getTime() - pollStart.getTime();
+                const pollWindowMinutes = pollWindowMs / 60000;
+
+                const intervalInMinutes = pollWindowMinutes / updatesPerDayCandidate;
                 calculatedUpdateIntervalMs = intervalInMinutes * 60 * 1000;
 
                 resultingNumberOfQueriesPerDay = updatesPerDayCandidate * numCitiesToQuery;
@@ -245,7 +536,8 @@ module.exports = NodeHelper.create({
             calculatedUpdateIntervalMs = Math.max(MIN_UPDATE_INTERVAL, calculatedUpdateIntervalMs);
             calculatedUpdateIntervalMs = Math.min(MAX_UPDATE_INTERVAL, calculatedUpdateIntervalMs);
 
-            this._log("INFO", `Update interval: ${(calculatedUpdateIntervalMs / 1000).toFixed(0)}s (${resultingNumberOfQueriesPerDay} queries/day)`);
+            const limitSource = this.adaptiveMaxQueries ? `adaptive:${effectiveMaxQueries}` : `config:${effectiveMaxQueries}`;
+            this._log("INFO", `Update interval: ${(calculatedUpdateIntervalMs / 1000).toFixed(0)}s (${resultingNumberOfQueriesPerDay} queries/day, ${limitSource})`);
 
             // 6. Write statistics to file if configured
             if (config.statisticsFileName) {
@@ -273,17 +565,19 @@ module.exports = NodeHelper.create({
                 }
             }
 
-            // 7. Send the TOP1 city data to the frontend
+            // 7. Send the TOP1 city data to the frontend (with fetch timestamp)
             this._log("INFO", `TOP1: ${top1CityData.name}, score=${top1CityData.score.toFixed(1)}, temp=${top1CityData.temperature}°C`);
-            this.sendSocketNotification("WEATHER_DATA", {
+            this.lastWeatherPayload = {
                 cityName: top1CityData.name,
                 temperature: top1CityData.temperature,
                 apparentTemperature: top1CityData.apparentTemperature,
                 weatherCode: top1CityData.weatherCode,
                 score: top1CityData.score,
                 isDay: isDayForTop1,
-                weatherIconClass: this.getWeatherIcon(top1CityData.weatherCode, isDayForTop1)
-            });
+                weatherIconClass: this.getWeatherIcon(top1CityData.weatherCode, isDayForTop1),
+                fetchTime: new Date().toISOString()
+            };
+            this.sendSocketNotification("WEATHER_DATA", this.lastWeatherPayload);
 
             // Success: schedule next poll at calculated interval
             this.hasData = true;
@@ -295,9 +589,178 @@ module.exports = NodeHelper.create({
             // nextPollDelay remains RETRY_DELAY
         }
 
-        // ALWAYS schedule next poll — this is the core resilience guarantee
+        this.scheduleNextPoll(nextPollDelay, config);
+    },
+
+    // Schedule next poll, applying night pause if applicable
+    scheduleNextPoll: function(nextPollDelay, config) {
+        const now = new Date();
+        const { pollStart, pollEnd } = this.getPollWindow(config);
+
+        if (now >= pollEnd) {
+            // Night: sleep until tomorrow's sunrise - 1h
+            const tomorrowPollStart = this.getTomorrowPollStart(config);
+            nextPollDelay = tomorrowPollStart.getTime() - now.getTime();
+            const wakeTime = tomorrowPollStart.toLocaleTimeString("de-DE", { hour: "2-digit", minute: "2-digit" });
+            this._log("INFO", `Night pause until ${wakeTime} (sunrise - 1h)`);
+        } else if (now < pollStart) {
+            // Before poll window (e.g., after UTC midnight reset but before sunrise - 1h)
+            nextPollDelay = pollStart.getTime() - now.getTime();
+            const wakeTime = pollStart.toLocaleTimeString("de-DE", { hour: "2-digit", minute: "2-digit" });
+            this._log("INFO", `Before sunrise, next poll at ${wakeTime}`);
+        }
+
         this._log("INFO", `Next poll in ${(nextPollDelay / 1000).toFixed(0)}s`);
         this.pollTimer = setTimeout(() => this.pollWeather(), nextPollDelay);
+    },
+
+    // Handle HTTP 429 "Daily API request limit exceeded"
+    handleDailyLimitReached: async function(config) {
+        const numCities = this.cities.length;
+        let todayPolls = 0;
+
+        if (config.statisticsFileName) {
+            const statsFilePath = this.path + "/" + config.statisticsFileName;
+            todayPolls = await this.countTodayUtcEntries(statsFilePath);
+        }
+
+        const detectedLimit = todayPolls * numCities + DEFAULT_WEATHER_BUDGET;
+        this.adaptiveMaxQueries = detectedLimit;
+
+        if (config.useBinaryJump) {
+            await this.saveRateLimitState(detectedLimit, 0);
+        }
+
+        this.sleeping = true;
+        this.sleepStartUtcDate = this.getUtcDateString(new Date());
+
+        const snifferMin = Math.round(config.snifferIntervalMs / 60000);
+        this._log("INFO", `Daily limit reached after ${todayPolls} polls (~${todayPolls * numCities} queries). Detected limit: ~${detectedLimit}. Sniffer active every ${snifferMin}min.`);
+
+        this.startSniffer();
+    },
+
+    // --- Sniffer: periodic API probe during sleep mode ---
+
+    startSniffer: function() {
+        clearTimeout(this.pollTimer);
+        clearTimeout(this.snifferTimer);
+        this.scheduleNextSniff();
+    },
+
+    scheduleNextSniff: function() {
+        const config = this.config;
+        const now = new Date();
+        const { pollStart, pollEnd } = this.getPollWindow(config);
+        let delay;
+
+        if (now >= pollEnd) {
+            const tomorrowPollStart = this.getTomorrowPollStart(config);
+            delay = tomorrowPollStart.getTime() - now.getTime();
+            const wakeTime = tomorrowPollStart.toLocaleTimeString("de-DE", { hour: "2-digit", minute: "2-digit" });
+            this._log("INFO", `Night, sniffer paused until ${wakeTime}`);
+        } else if (now < pollStart) {
+            delay = pollStart.getTime() - now.getTime();
+            const wakeTime = pollStart.toLocaleTimeString("de-DE", { hour: "2-digit", minute: "2-digit" });
+            this._log("INFO", `Before sunrise, sniffer paused until ${wakeTime}`);
+        } else {
+            delay = config.snifferIntervalMs;
+        }
+
+        this.snifferTimer = setTimeout(() => this.sniff(), delay);
+    },
+
+    sniff: async function() {
+        if (!this.sleeping) return;
+
+        const config = this.config;
+
+        // Check for UTC day change
+        const todayUtc = this.getUtcDateString(new Date());
+        if (todayUtc !== this.sleepStartUtcDate) {
+            this._log("INFO", "UTC day change, resuming");
+            this.sleeping = false;
+            clearTimeout(this.snifferTimer);
+
+            if (config.useBinaryJump) {
+                await this.checkDayChangeAndRecover();
+            } else {
+                this.adaptiveMaxQueries = null;
+                await this.deleteRateLimitState();
+            }
+
+            this.pollWeather();
+            return;
+        }
+
+        // Minimal API probe: first city, one variable
+        try {
+            const city = this.cities[0];
+            const probeUrl = `https://api.open-meteo.com/v1/forecast?latitude=${city.lat}&longitude=${city.lon}&current=temperature_2m`;
+
+            const controller = new AbortController();
+            const timeout = setTimeout(() => controller.abort(), HTTP_TIMEOUT);
+            const response = await fetch(probeUrl, { signal: controller.signal });
+            clearTimeout(timeout);
+
+            if (response.status === 429) {
+                this.scheduleNextSniff();
+                return;
+            }
+
+            if (!response.ok) {
+                this.scheduleNextSniff();
+                return;
+            }
+
+            // Success — API is available again
+            this._log("INFO", "Sniffer: API available, resuming");
+            this.sleeping = false;
+            clearTimeout(this.snifferTimer);
+
+            if (config.useBinaryJump) {
+                this._log("INFO", `Resuming with adaptive limit: ${this.adaptiveMaxQueries}`);
+            } else {
+                this.adaptiveMaxQueries = null;
+                this._log("INFO", "Resuming with config limit");
+            }
+
+            this.pollWeather();
+
+        } catch {
+            // Timeout or network error — silent retry
+            this.scheduleNextSniff();
+        }
+    },
+
+    // Check if a new UTC day started and apply binary jump recovery
+    checkDayChangeAndRecover: async function() {
+        if (!this.config.useBinaryJump) return;
+
+        try {
+            const data = await fs.readFile(this.getRateLimitStatePath(), "utf8");
+            const state = JSON.parse(data);
+            const todayUtc = this.getUtcDateString(new Date());
+
+            if (state.utcDate !== todayUtc) {
+                // New UTC day — apply binary jump
+                const newConsecutiveOkDays = state.consecutiveOkDays + 1;
+                const jumpedLimit = state.detectedLimit * Math.pow(2, newConsecutiveOkDays);
+                const configMax = this.config.openmeteoMaxQueriesPerDay || 5000;
+
+                if (jumpedLimit >= configMax) {
+                    await this.deleteRateLimitState();
+                    this.adaptiveMaxQueries = null;
+                    this._log("INFO", `Binary jump complete: limit restored to config value (${configMax}), flag file deleted`);
+                } else {
+                    this.adaptiveMaxQueries = jumpedLimit;
+                    await this.saveRateLimitState(state.detectedLimit, newConsecutiveOkDays);
+                    this._log("INFO", `Binary jump day ${newConsecutiveOkDays}: limit raised to ${jumpedLimit}`);
+                }
+            }
+        } catch {
+            // No flag file — normal operation, nothing to do
+        }
     },
 
     getWeatherCodeOverride: function(weatherCode, overrides) {

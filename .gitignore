@@ -5,6 +5,7 @@ node_modules/
 package-lock.json
 BestWeatherStatistics.csv
 BestWeatherStatisticsHCI.csv
+.rate_limit_state.json
 
 # OS files
 .DS_Store

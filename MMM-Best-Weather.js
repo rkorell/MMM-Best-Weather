@@ -15,6 +15,10 @@
  *                        (tOpt, sigma, wcOverrides). Added optional score display (showScore).
  *   2026-02-19: Added level-based logging (DebugLevel config parameter).
  *              Replaced all Log.log/info/warn/error with _log() helper using BestWeather prefix.
+ *   2026-04-08: AP-40: Added fetch timestamp display (linksbündig in first history row).
+ *              Added lat/lon config parameters for sunrise/sunset calculation.
+ *   # Modified: [2026-12-20 09:39] - Fetch time display now optional via showFetchTime (default false).
+ *   # Modified: [2026-12-23 08:53] - Neutral lat/lon defaults (Berlin) instead of the author's location.
  */
 
 Module.register("MMM-Best-Weather", {
@@ -90,9 +94,18 @@ Module.register("MMM-Best-Weather", {
         },
         showScore: false, // If true, show HCI score next to city name, e.g. "Freiburg (29)"
         showTop1History: false, // boolean, whether to display the history of TOP1 cities
+        showFetchTime: false, // boolean, whether to display the time of the last fetch left of the current TOP1 entry (requires showTop1History)
 
         // New config parameters for dynamic update interval
         openmeteoMaxQueriesPerDay: 5000, // Maximum Open-Meteo queries allowed per day for this module
+
+        // Mirror location for sunrise/sunset calculation (night pause)
+        lat: 52.52,       // Mirror latitude (default: Berlin) - set your own location
+        lon: 13.405,      // Mirror longitude (default: Berlin) - set your own location
+
+        // Rate limit recovery
+        useBinaryJump: true,                // true: gradual recovery over days, false: immediate config limit on sniffer success
+        snifferIntervalMs: 30 * 60 * 1000,  // 30 min — probe interval while sleeping after 429
 
         // Statistics file (new HCI format, old CSV remains as archive)
         statisticsFileName: "BestWeatherStatisticsHCI.csv", // File name for statistics
@@ -127,6 +140,7 @@ Module.register("MMM-Best-Weather", {
         this.weatherData = null; // Stores the fetched weather data
         this.loaded = false; // Flag if data has been loaded
         this.top1History = []; // Initializes the buffer for the TOP1 history
+        this.lastFetchTime = null; // HH:MM of the last fetch for display
         this._log("INFO", "Module starting, sending config to backend");
         this.sendSocketNotification("START_WEATHER_POLL", this.config);
     },
@@ -275,11 +289,30 @@ Module.register("MMM-Best-Weather", {
 
         if (this.config.showTop1History && this.top1History.length > 0) {
             this.top1History.forEach((city, index) => {
-                const historyEntry = document.createElement("div");
-                historyEntry.className = "history-entry" + (index === 0 ? " current-top1" : "");
-                historyEntry.innerHTML = city;
-                historyEntry.style.color = this.config.historyColor; // Apply color for history
-                top1HistoryInfo.appendChild(historyEntry);
+                if (index === 0 && this.config.showFetchTime && this.lastFetchTime) {
+                    // First history entry: flex row with fetch time (left) and city (right)
+                    const historyRow = document.createElement("div");
+                    historyRow.className = "history-entry-row current-top1";
+
+                    const fetchTimeSpan = document.createElement("span");
+                    fetchTimeSpan.className = "fetch-time dimmed";
+                    fetchTimeSpan.innerHTML = this.lastFetchTime;
+
+                    const citySpan = document.createElement("span");
+                    citySpan.className = "history-city";
+                    citySpan.innerHTML = city;
+                    citySpan.style.color = this.config.historyColor;
+
+                    historyRow.appendChild(fetchTimeSpan);
+                    historyRow.appendChild(citySpan);
+                    top1HistoryInfo.appendChild(historyRow);
+                } else {
+                    const historyEntry = document.createElement("div");
+                    historyEntry.className = "history-entry" + (index === 0 ? " current-top1" : "");
+                    historyEntry.innerHTML = city;
+                    historyEntry.style.color = this.config.historyColor;
+                    top1HistoryInfo.appendChild(historyEntry);
+                }
             });
         } else if (this.config.showTop1History && this.top1History.length === 0) {
             const noHistory = document.createElement("div");
@@ -300,6 +333,12 @@ Module.register("MMM-Best-Weather", {
         if (notification === "WEATHER_DATA") {
             this._log("INFO", `Data received: ${payload.cityName || "no city"}, ${payload.temperature !== undefined ? payload.temperature + "°C" : "no temp"}`);
             this.weatherData = payload;
+
+            // Extract fetch time as HH:MM for display
+            if (payload.fetchTime) {
+                const ft = new Date(payload.fetchTime);
+                this.lastFetchTime = ft.toLocaleTimeString("de-DE", { hour: "2-digit", minute: "2-digit" });
+            }
 
             // Add the current TOP1 city to the history
             if (this.weatherData && this.weatherData.cityName) {
